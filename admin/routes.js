@@ -2,17 +2,23 @@
 const crypto = require('crypto'), express = require('express'), path = require('path');
 const sessions = new Map(), fails = new Map(); let audit = [], ST = {};
 const TTL = 30 * 60 * 1000;
+const cleanup = setInterval(() => {
+  const now = Date.now();
+  for (const [id, session] of sessions) if (session.exp < now) sessions.delete(id);
+  for (const [ip, failure] of fails) if (failure.until < now && now - failure.last > TTL) fails.delete(ip);
+}, 60 * 1000).unref();
 const log = (who, act, ip) => { audit.push({ ts: Date.now(), who, act, ip }); if (audit.length > 5000) audit.shift(); ST.save && ST.save(); };
 const eq = (a, b) => { const x = crypto.createHash('sha256').update(String(a)).digest(), y = crypto.createHash('sha256').update(String(b)).digest(); return crypto.timingSafeEqual(x, y); };
 function verify(pw, stored) { // stored = "saltHex:hashHex" (see gen-hash.js)
   const [salt, hash] = String(stored || '').split(':'); if (!salt || !hash) return false;
+  if (!/^[\da-f]{32}$/i.test(salt) || !/^[\da-f]{128}$/i.test(hash)) return false;
   const h = crypto.scryptSync(pw, Buffer.from(salt, 'hex'), 64, { N: 32768, r: 8, p: 1, maxmem: 128 * 1024 * 1024 });
   return crypto.timingSafeEqual(h, Buffer.from(hash, 'hex'));
 }
 module.exports = (app, st) => {
   ST = st; audit = st.audit;
   const r = express.Router(); r.use(express.json({ limit: '10kb' }));
-  const allow = (process.env.ADMIN_IPS || '').split(',').filter(Boolean);
+  const allow = (process.env.ADMIN_IPS || '').split(',').map(x => x.trim()).filter(Boolean);
   r.use((q, s, n) => { s.set({ 'X-Robots-Tag': 'noindex', 'Cache-Control': 'no-store' });
     if (allow.length && !allow.includes(q.ip)) return s.sendStatus(404); n(); });
   const cookie = q => Object.fromEntries((q.headers.cookie || '').split(';').map(c => c.trim().split('=')).filter(a => a[0]));
@@ -21,7 +27,8 @@ module.exports = (app, st) => {
     if (q.method !== 'GET' && !eq(q.get('x-csrf') || '', se.csrf)) return s.sendStatus(403);
     se.exp = Date.now() + TTL; q.se = se; n(); };
   r.post('/api/login', (q, s) => {
-    const f = fails.get(q.ip) || { n: 0, until: 0 };
+    const f = fails.get(q.ip) || { n: 0, until: 0, last: Date.now() };
+    f.last = Date.now();
     if (f.until > Date.now()) return s.status(429).json({ error: 'locked' });
     if (!process.env.ADMIN_EMAIL || !process.env.ADMIN_PASSWORD_HASH) return s.status(503).json({ error: 'not_configured' });
     const { email, password } = q.body || {};
@@ -35,7 +42,12 @@ module.exports = (app, st) => {
     s.setHeader('Set-Cookie', `sid=${sid}; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=1800${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`);
     log(email, 'login', q.ip); s.json({ csrf });
   });
-  r.post('/api/logout', auth, (q, s) => { sessions.delete(cookie(q).sid); log(q.se.email, 'logout', q.ip); s.sendStatus(204); });
+  r.post('/api/logout', auth, (q, s) => {
+    sessions.delete(cookie(q).sid);
+    log(q.se.email, 'logout', q.ip);
+    s.setHeader('Set-Cookie', `sid=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`);
+    s.sendStatus(204);
+  });
   r.get('/api/stats', auth, (q, s) => {
     const socks = [...st.io.sockets.sockets.values()], c = {};
     socks.forEach(x => c[x.country] = (c[x.country] || 0) + 1);
